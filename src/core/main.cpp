@@ -103,6 +103,11 @@ SDL_Cursor *cursor_normal, *cursor_drag, *cursor_scissors;
 SDL_Window *gSDLWindow = NULL;
 void *gSDLGLContext = NULL;
 float gPixelScale = 1.0f;
+// Logical UI units per point. The toolbar is laid out for ~880 units, so the
+// whole UI is scaled to fill wider screens (bigger touch targets on iPad) and
+// shrunk slightly to fit portrait.
+static float gUiScale = 1.0f;
+static const float kToolbarWidth = 880.0f;
 int gTouchSelect = 0; // on-screen toggle replacing the shift/ctrl modifier keys
 int gTouchClone = 0;
 #endif
@@ -510,8 +515,8 @@ void process_events()
         case SDL_MOUSEMOTION:
             if (event.motion.which != SDL_TOUCH_MOUSEID)
             {
-                gUIState.mousex = event.motion.x;
-                gUIState.mousey = event.motion.y;
+                gUIState.mousex = (int)(event.motion.x / gUiScale);
+                gUIState.mousey = (int)(event.motion.y / gUiScale);
             }
             break;
         case SDL_MOUSEBUTTONDOWN:
@@ -519,8 +524,8 @@ void process_events()
             if (event.button.button == SDL_BUTTON_LEFT)
             {
                 gUIState.mousedown = 1;
-                gUIState.mousedownx = event.button.x;
-                gUIState.mousedowny = event.button.y;
+                gUIState.mousedownx = (int)(event.button.x / gUiScale);
+                gUIState.mousedowny = (int)(event.button.y / gUiScale);
                 gUIState.mousedownkeymod = gUIState.keymod;
             }
             if (event.button.button == SDL_BUTTON_RIGHT) do_cancel();
@@ -2112,9 +2117,12 @@ void initvideo()
         SDL_GetWindowSizeInPixels(gSDLWindow, &dw, &dh);
         if (ww <= 0 || wh <= 0 || dw <= 0 || dh <= 0)
             return;
-        gScreenWidth = ww;
-        gScreenHeight = wh;
-        gPixelScale = (ww > 0) ? (float)dw / (float)ww : 1.0f;
+        gUiScale = (float)ww / kToolbarWidth;
+        if (gUiScale < 0.85f) gUiScale = 0.85f;
+        if (gUiScale > 1.5f) gUiScale = 1.5f;
+        gScreenWidth = (int)(ww / gUiScale);
+        gScreenHeight = (int)(wh / gUiScale);
+        gPixelScale = (float)dw / (float)gScreenWidth;
         atanua_metal_init(gSDLWindow, dw, dh);
         glViewport(0, 0, dw, dh);
     }

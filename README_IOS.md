@@ -44,7 +44,8 @@ GLee and OpenGL ES are no longer used; the Quit button is removed on iOS.
 ## Known gaps and risks
 
 - Audio chip uses an SDL3 audio stream with a pull callback.
-- The toolbar is laid out for ~800 px width and fits an iPad but is not scaled for it.
+- The whole UI is scaled by screen width / 880 (clamped 0.85-1.5): ~1.36x on an 11" iPad in landscape,
+  slightly shrunk in portrait so the toolbar fits. iPhone screens are too narrow for the toolbar.
 - The compatibility layer preserves the small fixed-function subset used by Atanua. It captures the legacy draw
   calls, then replays triangles, lines, textures, blending and scissors in order on Metal; toolkit/core sources
   remain unchanged. It is intentionally not a general OpenGL implementation.
