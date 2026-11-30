@@ -17,6 +17,9 @@ struct Texture
 {
     int width = 0, height = 0;
     std::vector<unsigned char> pixels;
+    // levels 1..n as uploaded by glTexImage2D(level > 0)
+    std::vector<std::vector<unsigned char>> mips;
+    bool mipmapped = false;
     GLint wrapS = GL_CLAMP_TO_EDGE, wrapT = GL_CLAMP_TO_EDGE;
 };
 struct Buffer { std::vector<unsigned char> data; };
@@ -26,6 +29,7 @@ struct DrawCommand
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
     GLuint texture = 0;
     GLint wrapS = GL_CLAMP_TO_EDGE, wrapT = GL_CLAMP_TO_EDGE;
+    bool mipmapped = false;
     bool blending = false;
     GLenum blendSource = GL_SRC_ALPHA, blendDestination = GL_ONE_MINUS_SRC_ALPHA;
     bool scissor = false;
@@ -83,6 +87,10 @@ static id<MTLCommandQueue> gQueue;
 static id<MTLLibrary> gLibrary;
 static id<MTLRenderPipelineState> gPresentPipeline;
 static id<MTLTexture> gSceneTexture;
+// 4x MSAA render target, resolved into gSceneTexture every frame. Gives
+// antialiased wires (GL_LINE_SMOOTH) and edges for all geometry.
+static id<MTLTexture> gSceneMSAATexture;
+static NSUInteger gSampleCount = 1;
 static id<MTLTexture> gWhiteTexture;
 static CAMetalLayer *gLayer;
 static SDL_MetalView gMetalView;
@@ -145,6 +153,7 @@ static void setCommandState(DrawCommand &command)
         command.texture = gBoundTexture;
         command.wrapS = gTextures[gBoundTexture].wrapS;
         command.wrapT = gTextures[gBoundTexture].wrapT;
+        command.mipmapped = gTextures[gBoundTexture].mipmapped;
     }
 }
 
@@ -283,6 +292,7 @@ static id<MTLRenderPipelineState> drawPipeline(bool blending, GLenum source, GLe
     descriptor.fragmentFunction = [library newFunctionWithName:@"draw_fragment"];
     MTLRenderPipelineColorAttachmentDescriptor *attachment = descriptor.colorAttachments[0];
     attachment.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    descriptor.rasterSampleCount = gSampleCount;
     attachment.blendingEnabled = blending;
     if (blending)
     {
@@ -307,6 +317,16 @@ static void ensureSceneTexture()
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:gWidth height:gHeight mipmapped:NO];
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     gSceneTexture = [gDevice newTextureWithDescriptor:descriptor];
+    gSceneMSAATexture = nil;
+    if (gSampleCount > 1)
+    {
+        MTLTextureDescriptor *msaa = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:gWidth height:gHeight mipmapped:NO];
+        msaa.textureType = MTLTextureType2DMultisample;
+        msaa.sampleCount = gSampleCount;
+        msaa.usage = MTLTextureUsageRenderTarget;
+        msaa.storageMode = MTLStorageModePrivate;
+        gSceneMSAATexture = [gDevice newTextureWithDescriptor:msaa];
+    }
 }
 
 static void ensureWhiteTexture()
@@ -331,11 +351,34 @@ static void uploadMetalTexture(GLuint handle)
     const Texture &texture = gTextures[handle];
     if (texture.width <= 0 || texture.height <= 0 || texture.pixels.empty()) return;
     ensureMetalTextureSlot(handle);
-    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:texture.width height:texture.height mipmapped:NO];
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:texture.width height:texture.height mipmapped:texture.mipmapped];
     descriptor.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> gpuTexture = [gDevice newTextureWithDescriptor:descriptor];
     [gpuTexture replaceRegion:MTLRegionMake2D(0, 0, texture.width, texture.height) mipmapLevel:0
                     withBytes:texture.pixels.data() bytesPerRow:(NSUInteger)texture.width * 4];
+    if (texture.mipmapped)
+    {
+        // Use the levels the application computed itself (toolkit.cpp builds
+        // alpha-aware mips); generate whatever is missing on the GPU.
+        NSUInteger provided = 1;
+        int w = texture.width, h = texture.height;
+        for (const std::vector<unsigned char> &level : texture.mips)
+        {
+            if (provided >= gpuTexture.mipmapLevelCount) break;
+            w = std::max(1, w / 2); h = std::max(1, h / 2);
+            if (level.size() != (size_t)w * h * 4) break;
+            [gpuTexture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:provided withBytes:level.data() bytesPerRow:(NSUInteger)w * 4];
+            ++provided;
+        }
+        if (provided < gpuTexture.mipmapLevelCount && gQueue)
+        {
+            id<MTLCommandBuffer> command = [gQueue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            [blit generateMipmapsForTexture:gpuTexture];
+            [blit endEncoding];
+            [command commit];
+        }
+    }
     [gMetalTextures replaceObjectAtIndex:handle withObject:gpuTexture];
 }
 
@@ -350,16 +393,16 @@ static id<MTLTexture> metalTexture(GLuint handle)
     return gWhiteTexture;
 }
 
-static id<MTLSamplerState> sampler(GLint wrapS, GLint wrapT)
+static id<MTLSamplerState> sampler(GLint wrapS, GLint wrapT, bool mipmapped)
 {
     if (!gDevice) return nil;
     if (!gSamplers) gSamplers = [NSMutableDictionary dictionary];
-    NSString *key = [NSString stringWithFormat:@"%d:%d", wrapS == GL_REPEAT, wrapT == GL_REPEAT];
+    NSString *key = [NSString stringWithFormat:@"%d:%d:%d", wrapS == GL_REPEAT, wrapT == GL_REPEAT, mipmapped];
     id<MTLSamplerState> result = gSamplers[key];
     if (result) return result;
     MTLSamplerDescriptor *descriptor = [MTLSamplerDescriptor new];
     descriptor.minFilter = descriptor.magFilter = MTLSamplerMinMagFilterLinear;
-    descriptor.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    descriptor.mipFilter = mipmapped ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNotMipmapped;
     descriptor.sAddressMode = wrapS == GL_REPEAT ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
     descriptor.tAddressMode = wrapT == GL_REPEAT ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
     result = [gDevice newSamplerStateWithDescriptor:descriptor];
@@ -434,6 +477,7 @@ extern "C" void atanua_metal_init(SDL_Window *window, int drawableWidth, int dra
     gDevice = MTLCreateSystemDefaultDevice();
     if (!gDevice) return;
     gQueue = [gDevice newCommandQueue];
+    gSampleCount = [gDevice supportsTextureSampleCount:4] ? 4 : 1;
     gMetalView = SDL_Metal_CreateView(window);
     gLayer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(gMetalView);
     gLayer.device = gDevice;
@@ -480,9 +524,18 @@ extern "C" void atanua_metal_present(void)
         if (!drawable) return;
         id<MTLCommandBuffer> commandBuffer = [gQueue commandBuffer];
         MTLRenderPassDescriptor *scenePass = [MTLRenderPassDescriptor renderPassDescriptor];
-        scenePass.colorAttachments[0].texture = gSceneTexture;
+        if (gSceneMSAATexture)
+        {
+            scenePass.colorAttachments[0].texture = gSceneMSAATexture;
+            scenePass.colorAttachments[0].resolveTexture = gSceneTexture;
+            scenePass.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        }
+        else
+        {
+            scenePass.colorAttachments[0].texture = gSceneTexture;
+            scenePass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        }
         scenePass.colorAttachments[0].loadAction = gHasFrameClear ? MTLLoadActionClear : MTLLoadActionLoad;
-        scenePass.colorAttachments[0].storeAction = MTLStoreActionStore;
         scenePass.colorAttachments[0].clearColor = MTLClearColorMake(gFrameClear[0], gFrameClear[1], gFrameClear[2], gFrameClear[3]);
         id<MTLRenderCommandEncoder> scene = [commandBuffer renderCommandEncoderWithDescriptor:scenePass];
         NSUInteger vertexOffset = 0;
@@ -495,7 +548,7 @@ extern "C" void atanua_metal_present(void)
                 setScissor(scene, draw);
                 [scene setVertexBuffer:vertices offset:vertexOffset * sizeof(MetalVertex) atIndex:0];
                 [scene setFragmentTexture:metalTexture(draw.texture) atIndex:0];
-                [scene setFragmentSamplerState:sampler(draw.wrapS, draw.wrapT) atIndex:0];
+                [scene setFragmentSamplerState:sampler(draw.wrapS, draw.wrapT, draw.mipmapped) atIndex:0];
                 [scene drawPrimitives:draw.primitive vertexStart:0 vertexCount:draw.vertices.size()];
             }
             vertexOffset += draw.vertices.size();
@@ -549,10 +602,20 @@ extern "C" void atanua_metal_glGenTextures(GLsizei count, GLuint *textures)
 }
 extern "C" void atanua_metal_glTexImage2D(GLenum, GLint level, GLint, GLsizei width, GLsizei height, GLint, GLenum, GLenum, const GLvoid *pixels)
 {
-    if (!gBoundTexture || gBoundTexture >= gTextures.size() || level != 0 || !pixels || width <= 0 || height <= 0) return;
+    if (!gBoundTexture || gBoundTexture >= gTextures.size() || level < 0 || !pixels || width <= 0 || height <= 0) return;
     Texture &texture = gTextures[gBoundTexture];
+    const unsigned char *bytes = static_cast<const unsigned char *>(pixels);
+    if (level > 0)
+    {
+        // stored now, uploaded when the texture becomes mipmapped (see glTexParameteri)
+        if (texture.mips.size() < (size_t)level) texture.mips.resize(level);
+        texture.mips[level - 1].assign(bytes, bytes + (size_t)width * height * 4);
+        if (texture.mipmapped) uploadMetalTexture(gBoundTexture);
+        return;
+    }
     texture.width = width; texture.height = height;
-    texture.pixels.assign(static_cast<const unsigned char *>(pixels), static_cast<const unsigned char *>(pixels) + (size_t)width * height * 4);
+    texture.pixels.assign(bytes, bytes + (size_t)width * height * 4);
+    texture.mips.clear();
     uploadMetalTexture(gBoundTexture);
 }
 extern "C" void atanua_metal_glTexParameteri(GLenum, GLenum pname, GLint param)
@@ -560,6 +623,15 @@ extern "C" void atanua_metal_glTexParameteri(GLenum, GLenum pname, GLint param)
     if (!gBoundTexture || gBoundTexture >= gTextures.size()) return;
     if (pname == GL_TEXTURE_WRAP_S) gTextures[gBoundTexture].wrapS = param;
     if (pname == GL_TEXTURE_WRAP_T) gTextures[gBoundTexture].wrapT = param;
+    if (pname == GL_TEXTURE_MIN_FILTER)
+    {
+        bool mipmapped = param == GL_LINEAR_MIPMAP_LINEAR;
+        if (mipmapped != gTextures[gBoundTexture].mipmapped)
+        {
+            gTextures[gBoundTexture].mipmapped = mipmapped;
+            uploadMetalTexture(gBoundTexture);
+        }
+    }
 }
 extern "C" void atanua_metal_glTexParameterf(GLenum target, GLenum pname, GLfloat param) { atanua_metal_glTexParameteri(target, pname, (GLint)param); }
 extern "C" void atanua_metal_glPixelStorei(GLenum, GLint) {}
