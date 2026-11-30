@@ -29,6 +29,7 @@ distribution.
 #endif
 
 #include "basechipfactory.h"
+#include "label.h"
 #include "pluginchipfactory.h"
 
 #include "stb/stb_image_write.h"
@@ -358,10 +359,57 @@ static void gesture_update(int init)
     gGestureDist = dist; gGestureCX = cx; gGestureCY = cy;
 }
 
+// ---- on-screen keyboard support for Label chips ----
+// Text from the software keyboard arrives as SDL_EVENT_TEXT_INPUT (possibly
+// several characters per frame); the immediate mode UI consumes one keychar per
+// frame, so characters are queued and fed one at a time.
+static std::string gTextQueue;
+static int gTextInputItem = 0;
+
+static bool kbd_item_is_label()
+{
+    int item = gUIState.kbditem;
+    if (!IS_CHIP_ID(item) || GET_PIN_ID(item) != 0) return false;
+    int id = GET_CHIP_ID(item);
+    return id >= 0 && id < (int)gChip.size() && dynamic_cast<Label *>(gChip[id]) != NULL;
+}
+
+static void start_text_input()
+{
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, true);
+    SDL_StartTextInputWithProperties(gSDLWindow, props);
+    SDL_DestroyProperties(props);
+}
+
+static void update_text_input(int tapped)
+{
+    if (!gSDLWindow) return;
+    if (kbd_item_is_label())
+    {
+        // (re)open the keyboard when a label gets focus, or when it is tapped
+        // again after the user dismissed the keyboard
+        if (gTextInputItem != gUIState.kbditem ||
+            (tapped && !SDL_ScreenKeyboardShown(gSDLWindow)))
+            start_text_input();
+        gTextInputItem = gUIState.kbditem;
+    }
+    else if (gTextInputItem)
+    {
+        SDL_StopTextInput(gSDLWindow);
+        gTextInputItem = 0;
+        gTextQueue.clear();
+    }
+}
+
 void process_events()
 {
     SDL_Event event;
     gFrame++;
+    int tapped = 0;
 
     if (gTouchResetRequested.exchange(false, std::memory_order_acq_rel))
         reset_touch_state();
@@ -383,6 +431,7 @@ void process_events()
             gTF[slot].y = event.tfinger.y * gScreenHeight;
             if (touch_count() == 1)
             {
+                tapped = 1;
                 gUIState.mousex = (int)gTF[slot].x;
                 gUIState.mousey = (int)gTF[slot].y;
                 gUIState.mousedown = 1;
@@ -487,14 +536,21 @@ void process_events()
             gUIState.keyentered = sym;
             gUIState.keymod = event.key.mod;
             if (sym == SDLK_d && (event.key.mod & KMOD_CTRL)) gUIState.keyentered = SDLK_DELETE;
-            if (sym >= 32 && sym < 127)
+            if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER)
+                gTextQueue.push_back('\r');
+            else if (sym >= 32 && sym < 127 && !SDL_TextInputActive(gSDLWindow))
             {
+                // with text input active the same key also arrives as SDL_EVENT_TEXT_INPUT
                 int c = sym;
                 if ((event.key.mod & KMOD_SHIFT) && c >= 'a' && c <= 'z') c -= 32;
                 gUIState.keychar = c;
             }
             break;
         }
+        case SDL_EVENT_TEXT_INPUT:
+            for (const char *t = event.text.text; t && *t; ++t)
+                if (*t >= 32 && *t < 127) gTextQueue.push_back(*t);
+            break;
         case SDL_KEYUP:
         {
             int sym = event.key.key;
@@ -551,6 +607,14 @@ void process_events()
         gUIState.mousedown = 0;
         gPendingUp = 0;
     }
+
+    if (!gUIState.keychar && !gTextQueue.empty())
+    {
+        gUIState.keychar = (unsigned char)gTextQueue[0];
+        if (!gUIState.keyentered) gUIState.keyentered = gUIState.keychar;
+        gTextQueue.erase(0, 1);
+    }
+    update_text_input(tapped);
 
     // on-screen select/clone toggles stand in for the modifier keys
     if (gTouchSelect) gUIState.keymod |= gSelectKeyMask;
