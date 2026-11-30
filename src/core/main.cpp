@@ -2032,7 +2032,8 @@ void initvideo()
     if (!gSDLWindow)
     {
         gSDLWindow = SDL_CreateWindow("Atanua", gScreenWidth, gScreenHeight,
-            SDL_WINDOW_METAL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
+            SDL_WINDOW_METAL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE |
+            SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (!gSDLWindow)
         {
             fprintf(stderr, "Window creation failed: %s\n", SDL_GetError());
