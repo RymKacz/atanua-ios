@@ -35,10 +35,14 @@ GLee and OpenGL ES are no longer used; the Quit button is removed on iOS.
 - Rotate button rotates the selected chip
 - Hardware keyboard shortcuts (Cmd or Ctrl + S/L/Z/Y/...) work if a keyboard is attached
 
+## Text entry and settings
+
+- Tapping a Label chip opens the on-screen keyboard (Return = new line); it closes when focus leaves.
+- `atanua.xml` (settings, user name) is created in the app's Documents folder on first launch and can be
+  edited from the Files app; changes apply on next launch.
+
 ## Known gaps and risks
 
-- Text entry (chip labels) works only with a hardware keyboard; no on-screen keyboard hookup yet.
-- Atanua settings (`atanua.xml`) cannot be saved in the read-only app bundle, so defaults are used.
 - Audio chip uses an SDL3 audio stream with a pull callback.
 - The toolbar is laid out for ~800 px width and fits an iPad but is not scaled for it.
 - The compatibility layer preserves the small fixed-function subset used by Atanua. It captures the legacy draw

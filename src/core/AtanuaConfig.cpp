@@ -25,6 +25,19 @@ distribution.
 #include "tinyxml.h"
 #include <time.h>
 
+#ifdef IOS_VERSION
+// The working directory is the read-only app bundle; keep the editable config
+// in the Documents folder (visible in the Files app).
+static const char *config_path()
+{
+    static char path[1024];
+    snprintf(path, sizeof(path), "%s/atanua.xml", atanua_ios_documents_path());
+    return path;
+}
+#else
+static const char *config_path() { return "atanua.xml"; }
+#endif
+
 AtanuaConfig::AtanuaConfig()
 {
     mAntialiasedLines = 1;
@@ -74,7 +87,7 @@ static int h2i(char d)
 void AtanuaConfig::load()
 {
     TiXmlDocument doc;
-    FILE * f = fopen("atanua.xml", "rb");
+    FILE * f = fopen(config_path(), "rb");
 
     if (!f)
     {
@@ -175,7 +188,7 @@ void AtanuaConfig::load()
 		element->SetAttribute("SaveCount", "10");
 		element->SetAttribute("Interval", "1");
 
-        f = fopen("atanua.xml", "wb");
+        f = fopen(config_path(), "wb");
         if (f)
         {
             doc.SaveFile(f);
