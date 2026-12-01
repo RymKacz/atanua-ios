@@ -16,7 +16,6 @@ third_party/SDL3/
 # Local tooling / OS
 .DS_Store
 .remember/
-graphify-out/*
-!graphify-out/GRAPH_REPORT.md
+graphify-out/
 xcuserdata/
 *.xcuserstate
