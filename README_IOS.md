@@ -1,4 +1,4 @@
-# Atanua for iPad (Metal port)
+# Building Atanua for iPad
 
 The project builds with the iOS simulator toolchain and uses SDL3 for input/window
 management plus Metal for rendering and presentation.
